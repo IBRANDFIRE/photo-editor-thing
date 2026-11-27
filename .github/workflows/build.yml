@@ -1,0 +1,115 @@
+# =============================================================================
+#  PixelForge - build an installable Android APK on GitHub's servers (free)
+# =============================================================================
+#  This workflow compiles the app locally on the GitHub runner (no Expo account
+#  and no EAS cloud build needed) and uploads the finished .apk as a downloadable
+#  artifact. It is a "debug" APK: Android signs it with the standard debug key,
+#  so it installs on any phone (allow "install unknown apps") but it is NOT
+#  suitable for the Google Play Store. For a Play-ready, permanently-signed
+#  build use EAS (see BUILD_GUIDE.md).
+#
+#  Versions below are pinned to this project's real setup:
+#    Expo SDK 57.0.33 / React Native 0.86.3 / React 19.2.3
+#    Android: compileSdk 36, targetSdk 36, minSdk 24, buildTools 36.0.0,
+#             NDK 27.1.12297006, Gradle 9.3.1, AGP 8.12.0, Kotlin 2.1.20
+#    Node 20.19.4+ (React Native 0.86 requires it)
+# =============================================================================
+
+name: Build Android APK
+
+on:
+  # Run it by hand from the "Actions" tab -> "Build Android APK" -> "Run workflow".
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: "APK type: debug (installs anywhere) or release (smaller, unsigned)"
+        required: true
+        default: debug
+        type: choice
+        options:
+          - debug
+          - release
+  # Also build automatically on every push to the main branch.
+  push:
+    branches: [main, master]
+
+# The build only needs to read the repository.
+permissions:
+  contents: read
+
+# If you push twice quickly, cancel the older run.
+concurrency:
+  group: apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    name: Build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20.19.4"
+          cache: npm
+
+      - name: Set up Java 17 (required by the Android Gradle Plugin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up the Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install the exact SDK packages this project needs
+        run: |
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;27.1.12297006" \
+            "cmake;3.22.1"
+          yes | sdkmanager --licenses > /dev/null || true
+
+      - name: Install npm dependencies (from the lockfile)
+        run: npm ci --no-audit --no-fund
+
+      - name: Type-check the project
+        run: npm run typecheck
+
+      - name: Generate the native Android project
+        run: npx expo prebuild --platform android --no-install --clean
+
+      - name: Make the Gradle wrapper executable
+        run: chmod +x android/gradlew
+
+      - name: Build the debug APK
+        if: ${{ github.event_name == 'push' || inputs.build_type == 'debug' }}
+        working-directory: android
+        run: ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Build the release APK
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_type == 'release' }}
+        working-directory: android
+        run: ./gradlew assembleRelease --no-daemon --stacktrace
+
+      - name: Collect the APK
+        run: |
+          mkdir -p apk-out
+          find android/app/build/outputs/apk -name "*.apk" -exec cp {} apk-out/ \;
+          echo "--- APK files produced ---"
+          ls -lh apk-out
+
+      - name: Upload the APK as a downloadable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pixelforge-apk
+          path: apk-out/*.apk
+          if-no-files-found: error
+          retention-days: 30
